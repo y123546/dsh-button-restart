@@ -1,6 +1,6 @@
 {
   "name": "@pangxitong/dsh-restart-button",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Power button in the DeepSeek Harness (dsh) Web UI session header: click to expand a Close / Restart pair that shuts down or relaunches the whole DSH process. Self-contained, no external scripts.",
   "type": "module",
   "main": "lib/index.js",

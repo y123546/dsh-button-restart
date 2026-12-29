@@ -27,7 +27,7 @@
  * POSIX keeps the simple `sh -c 'sleep N; exec ...'` approach — there the
  * `detached` flag calls setsid(2), which genuinely reparents the child.
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,24 +83,43 @@ function launchParts(): { execPath: string; args: string[] } {
  * 顺序有意为之：先铺旧快照（保住只存在于当前进程、注册表里没有的变量，如启动器注入的
  * DSH_*），再用注册表覆盖同名变量；Path 单独合并，用户级排在机器级前面。
  */
+function readRegistryEnv(): { machine: Record<string, string>; user: Record<string, string> } {
+  const read = (key: string): Record<string, string> => {
+    const map: Record<string, string> = {};
+    let text = "";
+    try {
+      text = execFileSync("reg", ["query", key], { encoding: "utf8", windowsHide: true });
+    } catch {
+      return map;
+    }
+    for (const line of String(text).split(/\r?\n/)) {
+      const m = line.match(/^\s{2,}([^\s]+)\s+(REG_[A-Z_]+)\s+(.*)$/);
+      if (!m) continue;
+      map[m[1]] = m[3];
+    }
+    return map;
+  };
+  return {
+    machine: read("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
+    user: read("HKCU\\Environment"),
+  };
+}
+
 function psEnvRefreshLines(): string[] {
-  return [
-    "$__userEnv = Get-ItemProperty -Path 'HKCU:\\Environment' -ErrorAction SilentlyContinue",
-    "$__machineEnv = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -ErrorAction SilentlyContinue",
-    'foreach ($__src in @($__machineEnv, $__userEnv)) {',
-    '  if ($null -eq $__src) { continue }',
-    '  foreach ($__p in $__src.PSObject.Properties) {',
-    "    if ($__p.Name -like 'PS*') { continue }",
-    "    if ($__p.Name -eq 'Path') { continue }",
-    "    try { Set-Item -LiteralPath ('Env:' + $__p.Name) -Value ([string]$__p.Value) -ErrorAction Stop } catch { }",
-    '  }',
-    '}',
-    '$__pathParts = @()',
-    '$__pathParts += $__userEnv.Path',
-    '$__pathParts += $__machineEnv.Path',
-    "$__pathParts = $__pathParts | Where-Object { $_ }",
-    "if ($__pathParts.Count -gt 0) { Set-Item -LiteralPath 'Env:Path' -Value ($__pathParts -join ';') }",
-  ];
+  const lines: string[] = [];
+  const { machine, user } = readRegistryEnv();
+  for (const source of [machine, user]) {
+    for (const [key, value] of Object.entries(source)) {
+      if (key === "Path") continue;
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      lines.push("Set-Item -LiteralPath " + quotePs("Env:" + key) + " -Value " + quotePs(value));
+    }
+  }
+  const pathParts = [user.Path, machine.Path].filter((v) => typeof v === "string" && v.length > 0);
+  if (pathParts.length > 0) {
+    lines.push("Set-Item -LiteralPath 'Env:Path' -Value " + quotePs(pathParts.join(";")));
+  }
+  return lines;
 }
 
 function envSetupLines(): string[] {
