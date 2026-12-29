@@ -27,7 +27,7 @@
  * POSIX keeps the simple `sh -c 'sleep N; exec ...'` approach — there the
  * `detached` flag calls setsid(2), which genuinely reparents the child.
  */
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,56 +72,6 @@ function launchParts(): { execPath: string; args: string[] } {
  * so anything DSH was launched with (PATH, proxy settings, tokens, ...) would
  * otherwise be lost on the way back up.
  */
-/**
- * 重新从注册表读一遍用户/系统环境变量，覆盖到 helper 进程的 Env: 上。
- *
- * 为什么必须有这一步：按钮重启发生在**用户刚改过环境变量之后**（改路径、加新变量都算），
- * 而本插件原来的做法是把旧进程的 process.env 逐条 `Set-Item Env:` 回去——旧值是旧的，
- * 新加的变量在旧快照里根本不存在。结果就是「按住按钮重启一百次也不生效，只有冷启动才生效」。
- * PowerShell 的 Get-ItemProperty 读的是注册表当前值，不受父进程快照影响，正好补齐这一环。
- *
- * 顺序有意为之：先铺旧快照（保住只存在于当前进程、注册表里没有的变量，如启动器注入的
- * DSH_*），再用注册表覆盖同名变量；Path 单独合并，用户级排在机器级前面。
- */
-function readRegistryEnv(): { machine: Record<string, string>; user: Record<string, string> } {
-  const read = (key: string): Record<string, string> => {
-    const map: Record<string, string> = {};
-    let text = "";
-    try {
-      text = execFileSync("reg", ["query", key], { encoding: "utf8", windowsHide: true });
-    } catch {
-      return map;
-    }
-    for (const line of String(text).split(/\r?\n/)) {
-      const m = line.match(/^\s{2,}([^\s]+)\s+(REG_[A-Z_]+)\s+(.*)$/);
-      if (!m) continue;
-      map[m[1]] = m[3];
-    }
-    return map;
-  };
-  return {
-    machine: read("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
-    user: read("HKCU\\Environment"),
-  };
-}
-
-function psEnvRefreshLines(): string[] {
-  const lines: string[] = [];
-  const { machine, user } = readRegistryEnv();
-  for (const source of [machine, user]) {
-    for (const [key, value] of Object.entries(source)) {
-      if (key === "Path") continue;
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-      lines.push("Set-Item -LiteralPath " + quotePs("Env:" + key) + " -Value " + quotePs(value));
-    }
-  }
-  const pathParts = [user.Path, machine.Path].filter((v) => typeof v === "string" && v.length > 0);
-  if (pathParts.length > 0) {
-    lines.push("Set-Item -LiteralPath 'Env:Path' -Value " + quotePs(pathParts.join(";")));
-  }
-  return lines;
-}
-
 function envSetupLines(): string[] {
   const lines: string[] = [];
   for (const [key, value] of Object.entries(process.env)) {
@@ -134,8 +84,6 @@ function envSetupLines(): string[] {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     lines.push('Set-Item -LiteralPath ' + quotePs('Env:' + key) + ' -Value ' + quotePs(value));
   }
-  // 铺完旧快照再按注册表刷新（见 psEnvRefreshLines 注释）。
-  lines.push(...psEnvRefreshLines());
   return lines;
 }
 
@@ -215,11 +163,7 @@ function relaunchWindows(done: () => void): void {
 /** Last-resort Windows path: a detached spawn (works on many setups). */
 function relaunchViaSpawnWindows(): void {
   const { execPath, args } = launchParts();
-  // 这条兜底路径同样要先按注册表刷新环境，否则一旦 WMI 主路径失败，
-  // 用户刚改的环境变量又会被旧快照盖回去，症状和没修一样。
   const cmd =
-    psEnvRefreshLines().join('; ') +
-    '; ' +
     'Start-Sleep -Seconds ' +
     RESTART_DELAY_SECONDS +
     '; & ' +
